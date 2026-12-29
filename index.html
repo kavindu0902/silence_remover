@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Silence Remover — Jump-Cut Timeline Exporter</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Silence Remover</h1>
+      <span class="badge">100% Local — Zero Uploads</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" id="sampleBtn" class="btn btn-ghost">Try Sample Clip</button>
+    </div>
+  </header>
+
+  <main class="app">
+    <div id="errorBanner" class="error-banner" hidden>
+      <p id="errorText"></p>
+      <code id="errorCmd" hidden></code>
+      <button type="button" id="copyErrorCmd" class="btn btn-small" hidden>Copy FFmpeg extract command</button>
+    </div>
+
+    <section id="dropZone" class="dropzone" tabindex="0">
+      <input id="fileInput" type="file" accept=".mp3,.wav,.m4a,.mp4,.webm,.mov,audio/*,video/mp4,video/webm,video/quicktime" hidden>
+      <p class="drop-title">Drop an audio or video file</p>
+      <p class="drop-sub">.mp3 · .wav · .m4a · .mp4 · .webm · .mov — decoded in your browser, never uploaded</p>
+      <button type="button" id="browseBtn" class="btn">Choose file</button>
+    </section>
+
+    <section id="workspace" class="workspace" hidden>
+      <div class="filebar">
+        <div>
+          <strong id="fileName">—</strong>
+          <span id="fileMeta" class="muted"></span>
+        </div>
+        <button type="button" id="resetFileBtn" class="btn btn-ghost btn-small">Load another file</button>
+      </div>
+
+      <div class="preview-wrap">
+        <video id="previewVideo" class="preview-video" playsinline hidden></video>
+        <audio id="previewAudio" class="preview-audio" controls hidden></audio>
+      </div>
+
+      <div class="wave-wrap">
+        <canvas id="wave" width="1200" height="180"></canvas>
+        <p class="hint">Click a red cut to keep that pause. Drag or click teal speech to scrub. Red zones match the exported cuts.</p>
+      </div>
+
+      <div class="transport">
+        <button type="button" id="playBtn" class="btn">Play</button>
+        <label class="toggle">
+          <input type="checkbox" id="skipCutToggle" checked>
+          Skip cuts during preview
+        </label>
+        <span id="timeReadout" class="time-readout">0:00.00 / 0:00.00</span>
+      </div>
+
+      <div class="stats" id="statsBar">
+        <div><span class="stat-label">Original</span><strong id="statOriginal">0:00.00</strong></div>
+        <div><span class="stat-label">New length</span><strong id="statNew">0:00.00</strong></div>
+        <div><span class="stat-label">Time saved</span><strong id="statSaved">0%</strong></div>
+        <div><span class="stat-label">Cuts</span><strong id="statCuts">0</strong></div>
+      </div>
+
+      <div class="panel">
+        <div class="presets">
+          <span class="panel-label">Pacing presets</span>
+          <button type="button" class="btn btn-small preset" data-preset="shorts">Fast Shorts / Reels</button>
+          <button type="button" class="btn btn-small preset" data-preset="youtube">YouTube Talking Head</button>
+          <button type="button" class="btn btn-small preset" data-preset="podcast">Calm Podcast</button>
+          <button type="button" id="resetOverridesBtn" class="btn btn-small btn-ghost">Reset manual keeps</button>
+        </div>
+
+        <div class="sliders">
+          <label>
+            <span>Threshold <em id="thresholdVal">-35 dB</em></span>
+            <input id="threshold" type="range" min="-60" max="-10" step="1" value="-35">
+          </label>
+          <label>
+            <span>Min silence <em id="minSilenceVal">0.40 s</em></span>
+            <input id="minSilence" type="range" min="0.15" max="2.5" step="0.05" value="0.40">
+          </label>
+          <label>
+            <span>Pre-padding <em id="prePadVal">100 ms</em></span>
+            <input id="prePad" type="range" min="0" max="400" step="10" value="100">
+          </label>
+          <label>
+            <span>Post-padding <em id="postPadVal">100 ms</em></span>
+            <input id="postPad" type="range" min="0" max="400" step="10" value="100">
+          </label>
+          <label>
+            <span>Min gap to cut <em id="minGapVal">0.12 s</em></span>
+            <input id="minGap" type="range" min="0" max="0.5" step="0.01" value="0.12">
+          </label>
+          <label>
+            <span>Timeline FPS</span>
+            <select id="fps">
+              <option value="23.976">23.976</option>
+              <option value="24">24</option>
+              <option value="25">25</option>
+              <option value="29.97">29.97</option>
+              <option value="30" selected>30</option>
+              <option value="50">50</option>
+              <option value="60">60</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="path-helper">
+          <label>
+            Media folder / path (optional)
+            <input id="mediaFolder" type="text" placeholder="e.g. C:\Videos or /Users/you/Movies" autocomplete="off">
+          </label>
+          <p class="note">Relink Media: browsers cannot read a dropped file’s real disk path. Exports use the filename, plus this folder if you type it. In Premiere, Resolve, or Final Cut, relink to the original media if the clip is offline.</p>
+        </div>
+      </div>
+
+      <div class="exports">
+        <button type="button" id="exportXmlBtn" class="btn btn-primary">Download XML (Premiere Pro / DaVinci Resolve)</button>
+        <button type="button" id="exportFcpxmlBtn" class="btn btn-primary">Download FCPXML (Final Cut Pro / DaVinci Resolve)</button>
+        <button type="button" id="copyFfmpegBtn" class="btn">Copy FFmpeg Command</button>
+        <button type="button" id="downloadFfmpegBtn" class="btn">Download FFmpeg Scripts</button>
+        <button type="button" id="exportJsonBtn" class="btn">Export JSON</button>
+        <button type="button" id="exportCsvBtn" class="btn">Export CSV</button>
+      </div>
+      <p id="statusLine" class="status" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Runs entirely in this tab. Keyboard: Space play/pause · S skip-cut · ←/→ seek</span>
+  </footer>
+
+  <script src="engine.js"></script>
+  <script src="exporters.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Silence Remover — sanity checks</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; background: #0f1115; color: #e8edf7; margin: 24px; }
+    h1 { font-size: 1.2rem; }
+    .pass { color: #2dd4bf; }
+    .fail { color: #fb7185; }
+    li { margin: 6px 0; }
+    code { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <h1>Silence Remover sanity checks</h1>
+  <p id="summary">Running…</p>
+  <ol id="results"></ol>
+  <script src="engine.js"></script>
+  <script src="exporters.js"></script>
+  <script>
+  (function () {
+    var SR = window.SR;
+    var results = [];
+
+    function assert(name, cond, detail) {
+      results.push({ name: name, ok: !!cond, detail: detail || "" });
+    }
+
+    function finiteTree(value) {
+      if (typeof value === "number") return isFinite(value);
+      if (!value || typeof value !== "object") return true;
+      var k;
+      for (k in value) {
+        if (Object.prototype.hasOwnProperty.call(value, k) && !finiteTree(value[k])) return false;
+      }
+      return true;
+    }
+
+    function hops(duration, hop, db) {
+      var n = Math.max(1, Math.round(duration / hop));
+      var arr = new Float32Array(n);
+      var i;
+      for (i = 0; i < n; i++) arr[i] = db;
+      return arr;
+    }
+
+    function paint(arr, hop, t0, t1, db) {
+      var i0 = Math.max(0, Math.floor(t0 / hop));
+      var i1 = Math.min(arr.length, Math.ceil(t1 / hop));
+      var i;
+      for (i = i0; i < i1; i++) arr[i] = db;
+    }
+
+    var hop = 0.01;
+    var defaults = {
+      thresholdDb: -35,
+      minSilence: 0.4,
+      prePad: 0.1,
+      postPad: 0.1,
+      minGap: 0.12,
+      fpsKey: "30"
+    };
+
+    // 1. Completely silent file
+    (function () {
+      var duration = 2.0;
+      var analysis = SR.analysisFromRms(hops(duration, hop, -90), hop, duration);
+      var result = SR.detectSilence(analysis, defaults);
+      var json = SR.buildJson(result, { duration: duration });
+      var xml = SR.buildXmeml(result, { filename: "silent.wav", duration: duration, fpsKey: "30", isVideo: false });
+      var cmd = SR.buildFfmpegCommand(result, { filename: "silent.wav", duration: duration, isVideo: false });
+      assert("silent file yields 0 kept segments", result.kept.length === 0, "kept=" + result.kept.length);
+      assert("silent file stats have no NaN", finiteTree(result.stats) && result.stats.cutPercent === 100, JSON.stringify(result.stats));
+      assert("silent file exporters stay finite", json.indexOf("NaN") === -1 && xml.indexOf("NaN") === -1 && cmd.indexOf("NaN") === -1);
+    })();
+
+    // 2. Non-stop loud audio
+    (function () {
+      var duration = 2.0;
+      var analysis = SR.analysisFromRms(hops(duration, hop, -12), hop, duration);
+      var result = SR.detectSilence(analysis, defaults);
+      assert("loud file yields 1 kept segment", result.kept.length === 1, "kept=" + result.kept.length);
+      assert("loud file spans 0 to duration", result.kept[0] && result.kept[0].startFrame === 0 && Math.abs(result.kept[0].end - duration) < 0.04);
+      assert("loud file has 0 cuts", result.cuts.length === 0);
+    })();
+
+    // 3. Extreme padding clamps
+    (function () {
+      var duration = 1.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 0.3, 0.8, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var result = SR.detectSilence(analysis, {
+        thresholdDb: -35, minSilence: 0.2, prePad: 0.8, postPad: 0.8, minGap: 0, fpsKey: "30"
+      });
+      var ok = result.kept.every(function (k) {
+        return k.start >= 0 && k.end <= duration + 1e-9 && k.end > k.start && isFinite(k.start) && isFinite(k.end);
+      });
+      var cutsOk = result.cuts.every(function (c) {
+        return c.start >= 0 && c.end <= duration + 1e-9 && c.end > c.start;
+      });
+      assert("extreme padding never emits negative or past-end times", ok && cutsOk, JSON.stringify(result.kept));
+    })();
+
+    // 4. Adjacent kept segments overlapping after padding
+    (function () {
+      var duration = 2.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 0.70, 1.15, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var result = SR.detectSilence(analysis, {
+        thresholdDb: -35, minSilence: 0.3, prePad: 0.25, postPad: 0.25, minGap: 0.12, fpsKey: "30"
+      });
+      var overlap = false;
+      var i;
+      for (i = 1; i < result.kept.length; i++) {
+        if (result.kept[i].startFrame < result.kept[i - 1].endFrame) overlap = true;
+      }
+      assert("padding overlap merges into one continuous clip", result.kept.length === 1 && !overlap, "kept=" + result.kept.length);
+    })();
+
+    // 5. Micro-pause merging
+    (function () {
+      var duration = 2.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 0.90, 1.35, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var tight = SR.detectSilence(analysis, {
+        thresholdDb: -35, minSilence: 0.3, prePad: 0.1, postPad: 0.1, minGap: 0.3, fpsKey: "30"
+      });
+      assert("micro-pause shorter than min gap is merged", tight.kept.length === 1, "kept=" + tight.kept.length);
+    })();
+
+    // 6. Soft consonant padding
+    (function () {
+      var duration = 2.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 1.00, 1.08, -50);
+      paint(rms, hop, 1.08, 1.70, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var result = SR.detectSilence(analysis, defaults);
+      var keptSoft = result.kept.some(function (k) { return k.start <= 1.00 && k.end >= 1.08; });
+      assert("default post-padding keeps quiet consonant tail", keptSoft, JSON.stringify(result.kept));
+    })();
+
+    // 7. Zero-frame clips filtered
+    (function () {
+      var kept = SR.frameAlignKept(
+        [{ start: 0.001, end: 0.002, keep: true }, { start: 0.2, end: 0.8, keep: true }],
+        1.0,
+        "30"
+      );
+      var zero = kept.some(function (k) { return k.startFrame === k.endFrame; });
+      var xml = SR.buildXmeml({ kept: kept, cuts: [] }, { filename: "z.wav", duration: 1, fpsKey: "30", isVideo: false });
+      assert("zero-frame clips are dropped before XML", !zero && xml.indexOf("<in>0</in>\n              <out>0</out>") === -1, JSON.stringify(kept));
+    })();
+
+    // 8. 29.97 and 23.976 XMEML rate tags
+    (function () {
+      var result = { kept: [{ start: 0, end: 1, startFrame: 0, endFrame: 30, keep: true }], cuts: [] };
+      var xml2997 = SR.buildXmeml(result, { filename: "a.mp4", duration: 1, fpsKey: "29.97", isVideo: true });
+      var xml2398 = SR.buildXmeml(result, { filename: "a.mp4", duration: 1, fpsKey: "23.976", isVideo: true });
+      assert("29.97 xmeml uses timebase 30 + ntsc TRUE + DF", xml2997.indexOf("<timebase>30</timebase>") !== -1 && xml2997.indexOf("<ntsc>TRUE</ntsc>") !== -1 && xml2997.indexOf("<displayformat>DF</displayformat>") !== -1 && xml2997.indexOf("29.97") === -1);
+      assert("23.976 xmeml uses timebase 24 + ntsc TRUE", xml2398.indexOf("<timebase>24</timebase>") !== -1 && xml2398.indexOf("<ntsc>TRUE</ntsc>") !== -1 && xml2398.indexOf("23.976") === -1);
+    })();
+
+    // 9. FCPXML rational times
+    (function () {
+      var result = { kept: [{ start: 0, end: 1, startFrame: 0, endFrame: 30, keep: true }], cuts: [] };
+      var a = SR.buildFcpxml(result, { filename: "a.mp4", duration: 1, fpsKey: "29.97", isVideo: true });
+      var b = SR.buildFcpxml(result, { filename: "a.mp4", duration: 1, fpsKey: "23.976", isVideo: true });
+      var c = SR.buildFcpxml(result, { filename: "a.mp4", duration: 1, fpsKey: "30", isVideo: true });
+      assert("fcpxml 29.97 uses 1001/30000s", a.indexOf("1001/30000s") !== -1);
+      assert("fcpxml 23.976 uses 1001/24000s", b.indexOf("1001/24000s") !== -1);
+      assert("fcpxml 30 uses 1/30s", c.indexOf("1/30s") !== -1);
+    })();
+
+    // 10. XML escaping and pathurl encoding
+    (function () {
+      var name = "A&B <clip> \"x\" 'y'.mp4";
+      var result = { kept: [{ start: 0, end: 1, startFrame: 0, endFrame: 30, keep: true }], cuts: [] };
+      var xml = SR.buildXmeml(result, { filename: name, mediaFolder: "C:\\Takes & Cuts", duration: 1, fpsKey: "30", isVideo: true });
+      var fcp = SR.buildFcpxml(result, { filename: name, mediaFolder: "C:\\Takes & Cuts", duration: 1, fpsKey: "30", isVideo: true });
+      assert("xml escapes & < > \" '", xml.indexOf("A&amp;B &lt;clip&gt; &quot;x&quot; &apos;y&apos;.mp4") !== -1);
+      assert("pathurl encodes & as %26", xml.indexOf("%26") !== -1 && xml.indexOf("Takes & Cuts") === -1 && xml.indexOf("Takes &amp; Cuts") === -1);
+      assert("fcpxml escapes filename", fcp.indexOf("A&amp;B") !== -1 && fcp.indexOf("%26") !== -1);
+    })();
+
+    // 11. FFmpeg quoting
+    (function () {
+      var result = { kept: [{ start: 0, end: 1, startFrame: 0, endFrame: 30, keep: true }], cuts: [] };
+      var cmd = SR.buildFfmpegCommand(result, { filename: 'my "clip".mp4', mediaFolder: "C:\\My Videos", isVideo: true });
+      var bat = SR.buildFfmpegBat(result, { filename: 'my "clip".mp4', isVideo: true });
+      assert("ffmpeg command quotes paths", cmd.indexOf('-i "C:/My Videos/my \\"clip\\".mp4"') !== -1, cmd);
+      assert("ffmpeg command contains trim/concat", cmd.indexOf("trim=start=") !== -1 && cmd.indexOf("concat=n=") !== -1);
+      assert("bat script uses filter_complex_script", bat.indexOf("-filter_complex_script") !== -1);
+    })();
+
+    // 12. Very short clip
+    (function () {
+      var duration = 0.08;
+      var analysis = SR.analysisFromRms(hops(duration, hop, -12), hop, duration);
+      var result = SR.detectSilence(analysis, defaults);
+      assert("very short loud clip stays finite", finiteTree(result) && result.kept.length === 1 && result.cuts.length === 0 && Math.abs(result.stats.keptDuration - duration) < 1e-9, JSON.stringify(result.stats));
+    })();
+
+    // 13. Manual override by timestamp overlap
+    (function () {
+      var duration = 2.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 0.6, 1.3, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var auto = SR.detectSilence(analysis, defaults);
+      var cut = auto.cuts[0];
+      var keptPause = SR.detectSilence(analysis, Object.assign({}, defaults, {
+        overrides: cut ? [{ start: cut.start, end: cut.end }] : []
+      }));
+      assert("manual keep override removes that cut", auto.cuts.length >= 1 && keptPause.cuts.length === 0, "autoCuts=" + auto.cuts.length + " after=" + keptPause.cuts.length);
+    })();
+
+    // 14. Invalid extension helper
+    (function () {
+      assert("rejects .txt", !SR.isAllowedFile({ name: "notes.txt", type: "text/plain" }));
+      assert("accepts .wav", SR.isAllowedFile({ name: "voice.wav", type: "audio/wav" }));
+    })();
+
+    // 15. Frame rounding stays non-overlapping
+    (function () {
+      var duration = 3.0;
+      var rms = hops(duration, hop, -12);
+      paint(rms, hop, 0.5, 1.1, -80);
+      paint(rms, hop, 1.8, 2.4, -80);
+      var analysis = SR.analysisFromRms(rms, hop, duration);
+      var result = SR.detectSilence(analysis, Object.assign({}, defaults, { fpsKey: "29.97" }));
+      var i, bad = false;
+      for (i = 0; i < result.kept.length; i++) {
+        if (result.kept[i].endFrame <= result.kept[i].startFrame) bad = true;
+        if (i && result.kept[i].startFrame < result.kept[i - 1].endFrame) bad = true;
+      }
+      assert("29.97 frame-aligned clips never overlap or go zero-length", !bad && result.kept.length >= 1, JSON.stringify(result.kept));
+    })();
+
+    var list = document.getElementById("results");
+    var failed = 0;
+    results.forEach(function (r) {
+      if (!r.ok) failed++;
+      var li = document.createElement("li");
+      li.className = r.ok ? "pass" : "fail";
+      li.textContent = (r.ok ? "PASS" : "FAIL") + " — " + r.name + (r.detail ? " (" + r.detail + ")" : "");
+      list.appendChild(li);
+    });
+    document.getElementById("summary").textContent = failed
+      ? failed + " failed / " + results.length + " checks"
+      : "All " + results.length + " checks passed";
+    document.title = failed ? "FAIL — Silence Remover tests" : "PASS — Silence Remover tests";
+  })();
+  </script>
+</body>
+</html>
